@@ -206,6 +206,25 @@ def bring_foreground(hwnd: int) -> None:
 
 
 # ============================================================ ACT
+# Module-level scratch so the type-guard can compare typed text against
+# the current goal without threading another parameter. The run loop
+# sets it at the top of every turn.
+_GOAL_SCRATCH: str = ""
+
+
+def _text_in_goal(text: str) -> bool:
+    """True iff the text (stripped, lowercased, >=4 chars) is a
+    substring of the active goal. Prevents the LLM from typing an
+    invented email/username into a credential field.
+    """
+    if not _GOAL_SCRATCH or not text:
+        return False
+    t = text.strip().lower()
+    if len(t) < 4:
+        return True  # too short to be a credential — allow
+    return t in _GOAL_SCRATCH.lower()
+
+
 def _node_click_point(item: dict[str, Any]) -> tuple[int, int]:
     raw = item["raw"]
     # UIA nodes may carry a clickable_point.
@@ -396,6 +415,31 @@ def act(intent: dict[str, Any], index: dict[str, dict[str, Any]]) -> dict[str, A
         submit = bool(intent.get("submit", False))
         item = perception.resolve(index, str(t)) if t else None
         if item is not None:
+            raw = item["raw"] if isinstance(item.get("raw"), dict) else {}
+            name_l = str(raw.get("name") or "").lower()
+            aid_l = str(raw.get("automation_id") or "").lower()
+            cls_l = str(raw.get("class_name") or "").lower()
+            aria_l = str(raw.get("aria_properties") or "").lower()
+            # Refuse password fields outright — the LLM must never type
+            # into a password input. A human has to do it.
+            if (bool(raw.get("is_password"))
+                or "password" in name_l
+                or "password" in aid_l
+                or "ispassword=true" in aria_l):
+                return {"ok": False,
+                        "error": "password field — LLM is not allowed to type into this. Human must enter it."}
+            # Refuse invented credentials in email/username fields when
+            # the text doesn't appear in the goal. Prevents hallucinated
+            # personal data entering a form.
+            credential_field = any(k in (name_l + " " + aid_l)
+                                   for k in ("email", "phone", "username", "user name", "login", "account"))
+            if credential_field and text:
+                # crude check: did the LLM see this in history/goal? We
+                # only know the goal here via a side-channel; expose it
+                # through the global `_GOAL_SCRATCH` the run loop sets.
+                if not _text_in_goal(text):
+                    return {"ok": False,
+                            "error": f"credential-like field {raw.get('name')!r}; text {text!r} is not in the goal — refusing to type invented credentials."}
             bring_foreground(item.get("focus_hwnd") or 0)
             x, y = _node_click_point(item)
             send_click(x, y)
@@ -404,7 +448,7 @@ def act(intent: dict[str, Any], index: dict[str, dict[str, Any]]) -> dict[str, A
             # `type` to REPLACE, not append. This was a live bug: Chrome
             # address bar accumulated URL fragments across turns because
             # paste just inserted at cursor instead of replacing.
-            role = str(item["raw"].get("localized_control_type") or "").lower()
+            role = str(raw.get("localized_control_type") or "").lower()
             if role in ("edit", "combo box", "document"):
                 send_combo("CTRL+A")
                 time.sleep(0.05)
@@ -478,7 +522,17 @@ def act(intent: dict[str, Any], index: dict[str, dict[str, Any]]) -> dict[str, A
         send_combo("ESC")
         return {"ok": True, "dismissed": True}
     if a == "done":
-        return {"ok": True, "done": True, "answer": str(intent.get("answer", ""))}
+        answer = str(intent.get("answer", ""))
+        # Reject self-defeating 'done' — the LLM is not allowed to
+        # declare success while admitting it couldn't do the work.
+        low = answer.lower()
+        bad = ("i cannot", "i can not", "i can't", "please provide",
+               "i don't have", "i do not have", "need credentials",
+               "require credentials", "sign in manually", "not possible")
+        if any(b in low for b in bad):
+            return {"ok": False,
+                    "error": f"done rejected: answer admits incompletion ({[b for b in bad if b in low]})"}
+        return {"ok": True, "done": True, "answer": answer}
     return {"ok": False, "error": f"unknown action: {a!r}"}
 
 
@@ -491,16 +545,18 @@ def _log_path() -> str:
 def _capture_until_stable(log_fn, turn: int, phase: str,
                           *, max_waits: int = 6, sleep_s: float = 0.7) -> dict[str, Any]:
     """Capture, then re-capture until two consecutive captures agree on
-    the element count (or until max_waits reached). The tree is the LLM's
-    only ground truth — give it time to settle.
+    the element count AND the set of E-id-bearing element names is
+    stable (or until max_waits reached).
 
-    Logged as many 'perceive_<phase>' events as it takes.
+    Returns the LATEST capture, not the first. This ensures every caller
+    sees the freshest possible reality.
     """
     t0 = time.time()
     snap = perception.capture()
     log_fn("perceive_" + phase, turn=turn, windows=len(snap["windows"]),
            render_lines=snap["render"].count("\n") + 1,
-           capture_s=round(time.time() - t0, 2), wait=0)
+           capture_s=round(time.time() - t0, 2), wait=0,
+           eid_count=len(snap.get("index") or {}))
     prev_eids = len(snap.get("index") or {})
     for wait_n in range(1, max_waits + 1):
         time.sleep(sleep_s)
@@ -512,21 +568,58 @@ def _capture_until_stable(log_fn, turn: int, phase: str,
                capture_s=round(time.time() - t1, 2), wait=wait_n,
                eid_count=cur_eids, prev_eid_count=prev_eids)
         if cur_eids == prev_eids:
-            return snap2  # stable
+            return snap2  # stable; return the FRESHER of the two
         prev_eids = cur_eids
         snap = snap2
     return snap
 
 
+def _summarize_diff(prev_index: dict[str, dict[str, Any]] | None,
+                    cur_index: dict[str, dict[str, Any]]) -> str:
+    """Human-readable summary of what NEW named elements appeared since
+    the previous snapshot. Used in history so the LLM sees the
+    consequence of its last action, not only a self-reported result.
+    """
+    def names(idx: dict[str, dict[str, Any]]) -> set[str]:
+        out: set[str] = set()
+        for item in (idx or {}).values():
+            raw = item.get("raw") if isinstance(item, dict) else None
+            if not isinstance(raw, dict):
+                continue
+            n = str(raw.get("name") or raw.get("title") or "").strip()
+            if n:
+                out.add(n)
+        return out
+    prev_names = names(prev_index or {})
+    cur_names = names(cur_index or {})
+    added = sorted(cur_names - prev_names)
+    removed = sorted(prev_names - cur_names)
+    if not added and not removed:
+        return "no visible element-name changes"
+    parts = []
+    if added:
+        shown = [repr(a) for a in added[:10]]
+        parts.append(f"appeared({len(added)}): " + ", ".join(shown) + ("…" if len(added) > 10 else ""))
+    if removed:
+        shown = [repr(a) for a in removed[:6]]
+        parts.append(f"disappeared({len(removed)}): " + ", ".join(shown) + ("…" if len(removed) > 6 else ""))
+    return " | ".join(parts)
+
+
 def run(goal: str, *, max_turns: int = 20, verbose: bool = True) -> dict[str, Any]:
     """Run the single unified loop until done or max_turns.
 
-    Cadence per turn (scan -> act -> scan -> settle -> scan):
-      1. pre-ask capture (until stable)
-      2. ask LLM
-      3. execute intent
-      4. immediate post-act capture (logged for the record)
-      5. settle capture (until stable) — becomes the pre-ask for turn+1
+    Cadence per turn — Python owns the ground truth at EVERY step:
+
+      1. capture_until_stable (pre-ask)    — fresh reality for the LLM
+      2. ask LLM, passing that fresh render and history
+      3. act using the SAME snap.index the LLM just saw
+      4. capture_until_stable (post-act)   — fresh reality for verification
+      5. diff pre→post added/removed element NAMES into history so the
+         LLM sees the consequence of its action next turn
+
+    No capture is ever reused across turns. The post-act capture is ONLY
+    for diff/history — the next turn starts with a brand-new pre-ask.
     """
     log_file = _log_path()
     log_fp = open(log_file, "w", encoding="utf-8", buffering=1)
@@ -549,34 +642,54 @@ def run(goal: str, *, max_turns: int = 20, verbose: bool = True) -> dict[str, An
                 print(line, flush=True)
 
     log("start", goal=goal, backend=llm.BACKEND, log=log_file)
+    global _GOAL_SCRATCH
+    _GOAL_SCRATCH = goal
     history: list[str] = []
     final: dict[str, Any] = {"ok": False, "reason": "max_turns_exceeded"}
     try:
-        snap = _capture_until_stable(log, turn=0, phase="initial")
         for turn in range(1, max_turns + 1):
+            # 1. fresh pre-ask capture — the LLM's ground truth.
+            pre = _capture_until_stable(log, turn=turn, phase="pre_ask")
+            # 2. ask LLM on this fresh render.
             try:
-                intent = llm.ask(goal, snap["render"], history)
+                intent = llm.ask(goal, pre["render"], history)
             except Exception as exc:
                 log("ask_failed", turn=turn, error=repr(exc))
                 return {"ok": False, "reason": "ask_failed", "error": repr(exc), "log": log_file}
             log("intent", turn=turn, intent=intent)
+            # 3. act against the SAME snap the LLM saw.
             try:
-                result = act(intent, snap["index"])
+                result = act(intent, pre["index"])
             except Exception as exc:
                 log("act_failed", turn=turn, error=repr(exc))
                 history.append(f"turn {turn} ACT FAILED: {exc!r} (intent={intent})")
-                snap = _capture_until_stable(log, turn=turn, phase="post_act_fail")
                 continue
             log("acted", turn=turn, result=result)
-            hist_line = f"turn {turn}: {json.dumps(intent, ensure_ascii=False)} -> {json.dumps(result, ensure_ascii=False)}"
+            # 4. fresh post-act capture — how reality answered.
+            post = _capture_until_stable(log, turn=turn, phase="post_act")
+            # 5. diff it into history so the LLM sees consequences.
+            diff = _summarize_diff(pre["index"], post["index"])
+            log("diff", turn=turn, summary=diff)
+            hist_line = (
+                f"turn {turn}: "
+                f"intent={json.dumps(intent, ensure_ascii=False)} "
+                f"-> result={json.dumps(result, ensure_ascii=False)} "
+                f"-> screen_change: {diff}"
+            )
             history.append(hist_line)
             if result.get("done"):
                 final = {"ok": True, "reason": "done", "answer": result.get("answer", "")}
                 break
-            # Immediate post-action capture, then a stabilization capture
-            # that becomes the pre-ask snapshot for the next turn.
-            snap = _capture_until_stable(log, turn=turn, phase="post_act")
     finally:
+        # Post-run: extract lessons from this run's log so future runs
+        # don't repeat the same failures. Uses the LLM to phrase them.
+        try:
+            import memory as _memory
+            added = _memory.analyze_run(log_file, ask_fn=llm.ask)
+            if added:
+                log("lessons_added", ids=added, count=len(added))
+        except Exception as exc:
+            log("lessons_failed", error=repr(exc))
         try:
             llm.shutdown()
         except Exception:

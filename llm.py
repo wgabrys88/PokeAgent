@@ -516,7 +516,18 @@ def _extract_json_object(text: str) -> dict:
 # ============================================================ PUBLIC API
 def ask(goal: str, desktop: str, history: list[str]) -> dict[str, Any]:
     """Ask the LLM for the next intent. Returns the parsed intent dict."""
-    user = f"GOAL: {goal}\n\nDESKTOP:\n{desktop}\n\nHISTORY (most recent last):\n"
+    # Inject institutional memory relevant to this desktop + goal.
+    lessons_block = ""
+    try:
+        import memory as _memory
+        lessons = _memory.relevant_lessons(desktop, goal, top_n=6)
+        if lessons:
+            lessons_block = "LESSONS (apply when relevant):\n" + "\n".join(
+                f"- {l}" for l in lessons
+            ) + "\n\n"
+    except Exception:
+        pass
+    user = f"GOAL: {goal}\n\n{lessons_block}DESKTOP:\n{desktop}\n\nHISTORY (most recent last):\n"
     if history:
         user += "\n".join(history[-6:])
     else:
